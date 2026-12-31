@@ -1,0 +1,20 @@
+
+{
+  "agent": {
+    "name": "research-agent",
+    "role": "researcher"
+  },
+  "user": {
+    "id": "demo-user"
+  },
+  "task": {
+    "id": "task-001",
+    "description": "Read the approved research report"
+  },
+  "tool": {
+    "name": "file_reader",
+    "action": "read",
+    "resource": "report.txt"
+  },
+  "arguments": {}
+}
