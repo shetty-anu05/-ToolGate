@@ -1,5 +1,4 @@
-
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text
+﻿from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text
 from datetime import datetime, timezone
 
 from app.database import Base
@@ -52,8 +51,8 @@ class ApprovalRequest(Base):
     action = Column(String, nullable=False)
     resource = Column(String, nullable=False)
 
-    # Store requested file content until approval
     content = Column(Text, nullable=True)
+    parameters_json = Column(Text, nullable=True)
 
     status = Column(String, default="PENDING")
     reason = Column(Text, nullable=False)
@@ -64,3 +63,5 @@ class ApprovalRequest(Base):
     )
 
     reviewed_at = Column(DateTime(timezone=True), nullable=True)
+
+    expires_at = Column(DateTime(timezone=True), nullable=True)

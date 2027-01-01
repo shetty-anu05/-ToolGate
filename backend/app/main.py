@@ -1,7 +1,8 @@
-
+﻿
 import os
+import json
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import (
     FastAPI,
@@ -49,12 +50,61 @@ app = FastAPI(
 Base.metadata.create_all(bind=engine)
 
 
-# Local demonstration credentials.
-# Set TOOLGATE_ADMIN_KEY in your environment before deployment.
 ADMIN_KEY = os.getenv(
     "TOOLGATE_ADMIN_KEY",
     "tg_demo_admin_key"
 )
+
+APPROVAL_TIMEOUT_MINUTES = int(
+    os.getenv("TOOLGATE_APPROVAL_TIMEOUT_MINUTES", "5")
+)
+
+
+def expire_if_needed(db, approval):
+    """Expire pending approvals and record the expiration in the audit log."""
+
+    if approval.status != "PENDING":
+        return False
+
+    now = datetime.now(timezone.utc)
+    expiry = approval.expires_at
+
+    if expiry is None:
+        created = approval.created_at
+
+        if created is None:
+            expiry = now + timedelta(
+                minutes=APPROVAL_TIMEOUT_MINUTES
+            )
+        else:
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+
+            expiry = created + timedelta(
+                minutes=APPROVAL_TIMEOUT_MINUTES
+            )
+
+        approval.expires_at = expiry
+
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
+
+    if now >= expiry:
+        approval.status = "EXPIRED"
+        approval.reviewed_at = now
+
+        create_audit_log(
+            db,
+            approval.agent_name,
+            approval.tool_name,
+            approval.action,
+            "EXPIRED",
+            "Approval request expired before administrator review."
+        )
+
+        return True
+
+    return False
 
 
 def require_admin(x_admin_key: str = Header(default=None)):
@@ -75,7 +125,9 @@ def load_sample_data(db: Session):
     if agent is None:
         agent = Agent(
             name="research-agent",
-            api_key_hash=hash_api_key("tg_demo_research_key"),
+            api_key_hash=hash_api_key(
+                "tg_demo_research_key"
+            ),
             role="researcher",
             is_active=True
         )
@@ -183,26 +235,59 @@ def tool_request(
         )
 
     evaluation = evaluate_request(
-    db=db,
-    agent_name=agent.name,
-    tool_name=request.tool_name,
-    action=request.action,
-    resource=request.resource,
-    role=agent.role,
-    user_id=request.user_id,
-    task_id=request.task_id,
-    task_description=request.task_description,
-    arguments=request.parameters
-)
+        db=db,
+        agent_name=agent.name,
+        tool_name=request.tool_name,
+        action=request.action,
+        resource=request.resource,
+        role=agent.role,
+        user_id=request.user_id,
+        task_id=request.task_id,
+        task_description=request.task_description,
+        task_scope=request.task_scope,
+        arguments=request.parameters
+    )
 
     decision = evaluation["decision"]
     reason = evaluation["reason"]
+        # DRY RUN: Evaluate and log the decision without executing anything.
+    if request.dry_run:
 
+        dry_run_decisions = {
+            "ALLOW": "WOULD_ALLOW",
+            "DENY": "WOULD_DENY",
+            "PENDING": "WOULD_REQUIRE_APPROVAL"
+        }
+
+        audit_decision = dry_run_decisions.get(
+            decision,
+            "WOULD_DENY"
+        )
+
+        create_audit_log(
+            db,
+            agent.name,
+            request.tool_name,
+            request.action,
+            audit_decision,
+            f"DRY RUN: {reason}"
+        )
+
+        return {
+            "decision": "DRY_RUN",
+            "would_decide": decision,
+            "audit_decision": audit_decision,
+            "reason": reason,
+            "executed": False,
+            "result": None
+        }
+
+    # PENDING: Send sensitive operations to administrator approval.
     if decision == "PENDING":
 
         content = request.parameters.get("content")
 
-        if request.tool_name == "file_manager" and request.action == "write":
+        if request.tool_name in {"file_manager", "file_store"} and request.action == "write":
             if not isinstance(content, str):
                 raise HTTPException(
                     status_code=422,
@@ -214,9 +299,16 @@ def tool_request(
             tool_name=request.tool_name,
             action=request.action,
             resource=request.resource,
-            content=content if isinstance(content, str) else None,
+            content=(
+                content if isinstance(content, str) else None
+            ),
+            parameters_json=json.dumps(request.parameters),
             status="PENDING",
-            reason=reason
+            reason=reason,
+            expires_at=(
+                datetime.now(timezone.utc)
+                + timedelta(minutes=APPROVAL_TIMEOUT_MINUTES)
+            )
         )
 
         db.add(approval)
@@ -239,6 +331,7 @@ def tool_request(
             "message": "Waiting for administrator approval."
         }
 
+    # DENY: Do not execute the requested tool.
     if decision == "DENY":
 
         create_audit_log(
@@ -256,6 +349,7 @@ def tool_request(
             "result": None
         }
 
+    # ALLOW: Execute the authorized operation.
     result = execute_tool(
         request.tool_name,
         request.action,
@@ -281,6 +375,7 @@ def tool_request(
 
 @app.get("/approvals")
 def list_approvals(
+    admin=Depends(require_admin),
     db: Session = Depends(get_db)
 ):
     approvals = (
@@ -288,6 +383,15 @@ def list_approvals(
         .order_by(ApprovalRequest.id.desc())
         .all()
     )
+
+    changed = False
+
+    for approval in approvals:
+        if expire_if_needed(db, approval):
+            changed = True
+
+    if changed:
+        db.commit()
 
     return [
         {
@@ -299,10 +403,50 @@ def list_approvals(
             "status": a.status,
             "reason": a.reason,
             "created_at": a.created_at,
+            "expires_at": a.expires_at,
             "reviewed_at": a.reviewed_at
         }
         for a in approvals
     ]
+
+
+@app.get("/agent/approvals/{approval_id}")
+def get_agent_approval_status(
+    approval_id: int,
+    x_agent_key: str = Header(default=None),
+    db: Session = Depends(get_db)
+):
+    agent = authenticate_agent(db, x_agent_key)
+
+    if agent is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or inactive agent credentials."
+        )
+
+    approval = (
+        db.query(ApprovalRequest)
+        .filter(ApprovalRequest.id == approval_id)
+        .first()
+    )
+
+    if approval is None or approval.agent_name != agent.name:
+        raise HTTPException(
+            status_code=404,
+            detail="Approval request not found."
+        )
+
+    if expire_if_needed(db, approval):
+        db.commit()
+
+    return {
+        "approval_id": approval.id,
+        "status": approval.status,
+        "reason": approval.reason,
+        "created_at": approval.created_at,
+        "expires_at": approval.expires_at,
+        "reviewed_at": approval.reviewed_at
+    }
 
 
 @app.post("/approvals/{approval_id}/decision")
@@ -330,16 +474,40 @@ def review_approval(
             detail="This request has already been reviewed."
         )
 
+    if expire_if_needed(db, approval):
+        db.commit()
+
+        raise HTTPException(
+            status_code=409,
+            detail="This approval request has expired."
+        )
+
     if request.decision == "APPROVE":
+
+        try:
+            parameters = json.loads(
+                approval.parameters_json or "{}"
+            )
+        except (json.JSONDecodeError, TypeError):
+            raise HTTPException(
+                status_code=400,
+                detail="Stored approval parameters are invalid."
+            )
+
+        if not isinstance(parameters, dict):
+            raise HTTPException(
+                status_code=400,
+                detail="Stored approval parameters must be an object."
+            )
 
         result = execute_tool(
             approval.tool_name,
             approval.action,
             approval.resource,
-            {"content": approval.content}
+            parameters
         )
 
-        if not result.get("success"):
+        if not isinstance(result, dict) or not result.get("success"):
             raise HTTPException(
                 status_code=400,
                 detail={
@@ -428,3 +596,4 @@ def list_audit_logs(db: Session = Depends(get_db)):
         }
         for log in logs
     ]
+
